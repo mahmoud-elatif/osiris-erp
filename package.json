@@ -1,0 +1,18 @@
+{
+  "name": "osiris-erp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "أوزيريس — نظام ERP لشركة شحن وتخليص جمركي (نسخة سيرفر: Express + Postgres)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "init-db": "node db.js init"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.13.1"
+  }
+}
