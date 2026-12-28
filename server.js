@@ -71,7 +71,7 @@ async function initDb() {
     sql = sql.replace(/^[ \t]*COMMENT='[^']*';[ \t]*$/gm, ';');
     // DEFAULT 1/0 على أعمدة BOOLEAN لازم تبقى TRUE/FALSE في Postgres
     sql = sql.split('\n').map(function (l) { return /BOOLEAN/i.test(l) ? l.replace(/DEFAULT\s+1\b/i, 'DEFAULT TRUE').replace(/DEFAULT\s+0\b/i, 'DEFAULT FALSE') : l; }).join('\n');
-    await q(sql);
+    const stmts = sql.split(/;\s*\n/).map(function (x) { return x.trim(); }).filter(Boolean); let made = 0, skipped = 0; for (const st of stmts) { try { await q(st); made++; } catch (e) { if (['42710','42P07','42701','42P16','42P06','42P10'].indexOf(e.code) >= 0) { skipped++; continue; } throw new Error(e.message + ' || ' + st.slice(0, 90)); } } console.log('تم تنفيذ السكيما: ' + made + ' أمر، اتخطى ' + skipped);
     console.log('تم تنفيذ السكيما');
   }
   // مستخدم مدير افتراضي لو مفيش مستخدمين
