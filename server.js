@@ -80,8 +80,8 @@ async function initDb() {
     const email = process.env.ADMIN_EMAIL || 'admin@osiris.local';
     const pass = process.env.ADMIN_PASSWORD || 'Osiris@2027';
     await q(
-      `INSERT INTO users (email, full_name, password_hash, role, is_active)
-       VALUES ($1,$2,$3,'admin',true)`,
+      `INSERT INTO users (email, name, password_hash, role, status)
+       VALUES ($1,$2,$3,'admin','active')`,
       [email, 'مدير النظام', hashPassword(pass)]
     );
     console.log('تم إنشاء مستخدم مدير:', email);
@@ -100,10 +100,10 @@ app.use(async (req, res, next) => {
     if (!token) return next();
     const sid = decodeURIComponent(token.split('=')[1] || '');
     const r = await q(
-      `SELECT s.token, s.expires_at, u.id, u.email, u.full_name, u.role, u.is_active
+      `SELECT s.token_hash AS token, u.id, u.email, u.name AS full_name, u.role, u.status
          FROM sessions s JOIN users u ON u.id = s.user_id
-        WHERE s.token = $1`, [sid]);
-    if (r.rows.length && new Date(r.rows[0].expires_at) > new Date() && r.rows[0].is_active) {
+        WHERE s.token_hash = $1 AND s.ended_at IS NULL AND s.started_at > now() - interval '7 days'`, [sid]);
+    if (r.rows.length && r.rows[0].status === 'active') {
       req.user = r.rows[0];
     }
     next();
@@ -121,7 +121,7 @@ function needAdmin(req, res, next) {
 }
 async function audit(req, action, entity, entityId, details) {
   try {
-    await q(`INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, details)
+    await q(`INSERT INTO audit_log (user_id, user_name, action, entity, entity_id, note)
              VALUES ($1,$2,$3,$4,$5,$6)`,
       [req.user ? req.user.id : null, req.user ? req.user.email : null,
        action, entity, entityId ? String(entityId) : null, details || null]);
@@ -134,18 +134,18 @@ app.post('/api/login', async (req, res) => {
   if (!email || !password) return res.status(400).json({ error: 'missing_fields' });
   const r = await q('SELECT * FROM users WHERE lower(email) = lower($1)', [email]);
   const u = r.rows[0];
-  if (!u || !u.is_active || !checkPassword(password, u.password_hash)) {
+  if (!u || u.status !== 'active' || !checkPassword(password, u.password_hash)) {
     return res.status(401).json({ error: 'wrong_credentials' });
   }
   const token = crypto.randomBytes(32).toString('hex');
   const days = 7;
-  await q(`INSERT INTO sessions (token, user_id, expires_at) VALUES ($1,$2, now() + ($3 || ' days')::interval)`,
-    [token, u.id, days]);
+  await q(`INSERT INTO sessions (token_hash, user_id, started_at, last_seen_at, ip, user_agent) VALUES ($1,$2, now(), now(), $3, $4)`,
+    [token, u.id, req.ip || null, (req.headers['user-agent'] || '').slice(0, 250)]);
   res.setHeader('Set-Cookie',
     `osiris_sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${days * 86400}`);
   req.user = u;
   await audit(req, 'login', 'users', u.id, 'تسجيل دخول');
-  res.json({ ok: true, user: { id: u.id, email: u.email, full_name: u.full_name, role: u.role } });
+  res.json({ ok: true, user: { id: u.id, email: u.email, full_name: u.name, role: u.role } });
 });
 
 app.post('/api/logout', async (req, res) => {
@@ -153,7 +153,7 @@ app.post('/api/logout', async (req, res) => {
     .find(s => s.startsWith('osiris_sid='));
   if (token) {
     const sid = decodeURIComponent(token.split('=')[1] || '');
-    await q('DELETE FROM sessions WHERE token = $1', [sid]);
+    await q('UPDATE sessions SET ended_at = now() WHERE token_hash = $1', [sid]);
   }
   res.setHeader('Set-Cookie', 'osiris_sid=; Path=/; Max-Age=0');
   res.json({ ok: true });
@@ -312,7 +312,7 @@ app.get('/api/stats', needAuth, async (req, res) => {
       (SELECT COALESCE(sum(total),0)::numeric FROM invoices)         AS invoices_total,
       (SELECT count(*)::int FROM invoices WHERE status = 'unpaid')   AS invoices_unpaid,
       (SELECT count(*)::int FROM customers)                          AS customers_total,
-      (SELECT count(*)::int FROM users WHERE is_active)              AS users_total`);
+      (SELECT count(*)::int FROM users WHERE status = 'active')              AS users_total`);
   res.json(s.rows[0]);
 });
 
