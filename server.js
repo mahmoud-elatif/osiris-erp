@@ -69,6 +69,8 @@ async function initDb() {
     let sql = fs.readFileSync(schemaPath, 'utf8');
     // نشيل خيارات MySQL الزايدة (COMMENT) اللي Postgres مايفهمهاش
     sql = sql.replace(/^[ \t]*COMMENT='[^']*';[ \t]*$/gm, ';');
+    // DEFAULT 1/0 على أعمدة BOOLEAN لازم تبقى TRUE/FALSE في Postgres
+    sql = sql.split('\n').map(function (l) { return /BOOLEAN/i.test(l) ? l.replace(/DEFAULT\s+1\b/i, 'DEFAULT TRUE').replace(/DEFAULT\s+0\b/i, 'DEFAULT FALSE') : l; }).join('\n');
     await q(sql);
     console.log('تم تنفيذ السكيما');
   }
