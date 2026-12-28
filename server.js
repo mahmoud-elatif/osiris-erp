@@ -1,196 +1,344 @@
-// سيرفر طربوشة — Express + Postgres (Neon)
+/* =============================================================================
+   أوزيريس ERP — سيرفر Node/Express + Postgres (Neon)
+   Osiris ERP server: Express + Postgres
+   -----------------------------------------------------------------------------
+   الملف ده فيه:
+   1) الاتصال بقاعدة البيانات (Neon) وتهيئة السكيما أول ما السيرفر يقوم
+   2) تسجيل الدخول والجلسات (الجلسات في الداتابيز مش في الذاكرة)
+   3) المستخدمين والأدوار والصلاحيات
+   4) سجل الحركات (audit log)
+   5) واجهة /api للعملاء والشحنات والفواتير
+   6) تقديم شاشات أوسيريس من فولدر public
+   ============================================================================= */
+
 const express = require('express');
 const path = require('path');
-const crypto = require('crypto');
 const fs = require('fs');
-const DB = require('./db');
-const BACKUP = require('./backup');
+const crypto = require('crypto');
+const { Pool } = require('pg');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json({ limit: '14mb' }));
-app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
-
-/* ---------- sessions (in memory) ---------- */
-const TOKENS = new Map();
-const TOKEN_TTL = 12 * 60 * 60 * 1000;
-function newToken() {
-  const t = crypto.randomBytes(24).toString('hex');
-  TOKENS.set(t, Date.now() + TOKEN_TTL);
-  return t;
-}
-function isAdmin(req) {
-  const t = req.get('x-token') || (req.body && req.body.token) || '';
-  const exp = TOKENS.get(t);
-  if (!exp || exp < Date.now()) { TOKENS.delete(t); return false; }
-  return true;
-}
-function needAdmin(req, res) {
-  if (!isAdmin(req)) { res.status(401).json({ error: 'unauthorized' }); return false; }
-  return true;
-}
-const wrap = fn => (req, res) => Promise.resolve(fn(req, res)).catch(e => {
-  console.error(e);
-  if (!res.headersSent) res.status(500).json({ error: 'server_error', message: String(e.message || e).slice(0, 200) });
+/* ---------------------------------------------------------------- الداتابيز */
+// Neon محتاج SSL. لو DATABASE_URL مش موجود السيرفر بيقف ويقول السبب.
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('neon.tech')
+    ? { rejectUnauthorized: false }
+    : false,
+  max: 5,                        // باقة Neon المجانية: اتصالات قليلة
+  idleTimeoutMillis: 20000,
 });
 
-/* ---------- state ---------- */
-// الموقع العام بياخد المنيو بس — من غير طلبات ولا بيانات عملاء
-app.get('/api/menu', wrap(async (req, res) => {
-  res.json(await DB.publicState());
-}));
+async function q(sql, params) { return pool.query(sql, params); }
 
-// الحالة الكاملة (طلبات + عملاء) للوحة المحل بس
-app.get('/api/state', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  res.json(await DB.exportState());
-  BACKUP.maybeDaily().catch(() => {});
-}));
+/* ---------------------------------------------------------------- كلمات السر */
+// scrypt من غير أي مكتبة خارجية (crypto المدمجة)
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return salt + ':' + hash;
+}
+function checkPassword(plain, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, hash] = stored.split(':');
+  const test = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(test, 'hex'));
+}
 
-app.post('/api/login', wrap(async (req, res) => {
-  const pin = String((req.body && req.body.pin) || '').trim();
-  if (!(await DB.checkPin(pin))) return res.status(401).json({ error: 'wrong_pin' });
-  res.json({ token: newToken() });
-}));
+/* ---------------------------------------------------------------- الصلاحيات */
+// كل دور بيشوف إيه. الأدوار الأربعة اللي اتفقنا عليها.
+const ROLES = {
+  admin:      { ar: 'مدير',        modules: ['*'] },
+  accountant: { ar: 'محاسب',       modules: ['dashboard', 'invoices', 'customers', 'reports', 'journal'] },
+  shipping:   { ar: 'موظف شحن',    modules: ['dashboard', 'shipments', 'customers', 'quotes', 'rfqs'] },
+  viewer:     { ar: 'مشاهدة فقط',  modules: ['dashboard'] },
+};
+function can(role, moduleName) {
+  const r = ROLES[role];
+  if (!r) return false;
+  return r.modules.includes('*') || r.modules.includes(moduleName);
+}
 
-app.post('/api/state', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const { key, value } = req.body || {};
-  if (key === 'menu') await DB.saveMenu(value || []);
-  else if (key === 'offers') await DB.saveRows('offers', value || []);
-  else if (key === 'jobs') await DB.saveRows('jobs', value || []);
-  else if (key === 'shop') await DB.kvSet('shop', value || {});
-  else if (key === 'theme') await DB.kvSet('theme', value || {});
-  else if (key === 'imgs') await DB.kvSet('imgs', value || { items: {}, offers: {} });
-  else if (key === 'couriers') await DB.setCouriers(value || []);
-  else return res.status(400).json({ error: 'unknown_key' });
+/* ---------------------------------------------------------------- تهيئة الداتابيز */
+async function initDb() {
+  // السكيما المحوّلة من db/SCHEMA.sql بتاع أوسيريس (٤٠ جدول)
+  const schemaPath = path.join(__dirname, 'schema.postgres.sql');
+  if (fs.existsSync(schemaPath)) {
+    let sql = fs.readFileSync(schemaPath, 'utf8');
+    // نشيل خيارات MySQL الزايدة (COMMENT) اللي Postgres مايفهمهاش
+    sql = sql.replace(/^[ \t]*COMMENT='[^']*';[ \t]*$/gm, ';');
+    await q(sql);
+    console.log('تم تنفيذ السكيما');
+  }
+  // مستخدم مدير افتراضي لو مفيش مستخدمين
+  const n = Number((await q('SELECT count(*)::int AS c FROM users')).rows[0].c);
+  if (n === 0) {
+    const email = process.env.ADMIN_EMAIL || 'admin@osiris.local';
+    const pass = process.env.ADMIN_PASSWORD || 'Osiris@2027';
+    await q(
+      `INSERT INTO users (email, full_name, password_hash, role, is_active)
+       VALUES ($1,$2,$3,'admin',true)`,
+      [email, 'مدير النظام', hashPassword(pass)]
+    );
+    console.log('تم إنشاء مستخدم مدير:', email);
+  }
+}
+
+/* ---------------------------------------------------------------- Middleware */
+app.use(express.json({ limit: '1mb' }));
+
+// نجيب المستخدم من كوكي الجلسة
+app.use(async (req, res, next) => {
+  try {
+    const token = (req.headers.cookie || '')
+      .split(';').map(s => s.trim())
+      .find(s => s.startsWith('osiris_sid='));
+    if (!token) return next();
+    const sid = decodeURIComponent(token.split('=')[1] || '');
+    const r = await q(
+      `SELECT s.token, s.expires_at, u.id, u.email, u.full_name, u.role, u.is_active
+         FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token = $1`, [sid]);
+    if (r.rows.length && new Date(r.rows[0].expires_at) > new Date() && r.rows[0].is_active) {
+      req.user = r.rows[0];
+    }
+    next();
+  } catch (e) { next(e); }
+});
+
+function needAuth(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'unauthorized' });
+  next();
+}
+function needAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'unauthorized' });
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'forbidden' });
+  next();
+}
+async function audit(req, action, entity, entityId, details) {
+  try {
+    await q(`INSERT INTO audit_log (user_id, user_email, action, entity, entity_id, details)
+             VALUES ($1,$2,$3,$4,$5,$6)`,
+      [req.user ? req.user.id : null, req.user ? req.user.email : null,
+       action, entity, entityId ? String(entityId) : null, details || null]);
+  } catch (e) { console.error('audit', e.message); }
+}
+
+/* ---------------------------------------------------------------- الدخول */
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) return res.status(400).json({ error: 'missing_fields' });
+  const r = await q('SELECT * FROM users WHERE lower(email) = lower($1)', [email]);
+  const u = r.rows[0];
+  if (!u || !u.is_active || !checkPassword(password, u.password_hash)) {
+    return res.status(401).json({ error: 'wrong_credentials' });
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  const days = 7;
+  await q(`INSERT INTO sessions (token, user_id, expires_at) VALUES ($1,$2, now() + ($3 || ' days')::interval)`,
+    [token, u.id, days]);
+  res.setHeader('Set-Cookie',
+    `osiris_sid=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${days * 86400}`);
+  req.user = u;
+  await audit(req, 'login', 'users', u.id, 'تسجيل دخول');
+  res.json({ ok: true, user: { id: u.id, email: u.email, full_name: u.full_name, role: u.role } });
+});
+
+app.post('/api/logout', async (req, res) => {
+  const token = (req.headers.cookie || '').split(';').map(s => s.trim())
+    .find(s => s.startsWith('osiris_sid='));
+  if (token) {
+    const sid = decodeURIComponent(token.split('=')[1] || '');
+    await q('DELETE FROM sessions WHERE token = $1', [sid]);
+  }
+  res.setHeader('Set-Cookie', 'osiris_sid=; Path=/; Max-Age=0');
   res.json({ ok: true });
-}));
+});
 
-app.post('/api/pin', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const pin = String((req.body && req.body.pin) || '').trim();
-  if (!/^\d{4,8}$/.test(pin)) return res.status(400).json({ error: 'bad_pin' });
-  await DB.setPin(pin);
+app.get('/api/me', needAuth, (req, res) => {
+  res.json({
+    user: req.user,
+    role_ar: (ROLES[req.user.role] || {}).ar || req.user.role,
+    modules: (ROLES[req.user.role] || {}).modules || [],
+    roles: Object.entries(ROLES).map(([k, v]) => ({ key: k, ar: v.ar })),
+  });
+});
+
+/* ---------------------------------------------------------------- المستخدمون */
+app.get('/api/users', needAuth, async (req, res) => {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'forbidden' });
+  const r = await q(`SELECT id, email, full_name, role, is_active, created_at
+                       FROM users ORDER BY id`);
+  res.json({ users: r.rows, roles: Object.entries(ROLES).map(([k, v]) => ({ key: k, ar: v.ar })) });
+});
+
+app.post('/api/users', needAdmin, async (req, res) => {
+  const { email, full_name, password, role } = req.body || {};
+  if (!email || !full_name || !password) return res.status(400).json({ error: 'missing_fields' });
+  if (!ROLES[role]) return res.status(400).json({ error: 'bad_role' });
+  if (String(password).length < 8) return res.status(400).json({ error: 'weak_password' });
+  try {
+    const r = await q(
+      `INSERT INTO users (email, full_name, password_hash, role, is_active)
+       VALUES ($1,$2,$3,$4,true) RETURNING id, email, full_name, role, is_active`,
+      [email, full_name, hashPassword(password), role]);
+    await audit(req, 'create', 'users', r.rows[0].id, 'إضافة مستخدم ' + email);
+    res.json({ ok: true, user: r.rows[0] });
+  } catch (e) {
+    if (String(e.message).includes('duplicate')) return res.status(409).json({ error: 'email_exists' });
+    throw e;
+  }
+});
+
+app.patch('/api/users/:id', needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const { full_name, role, is_active, password } = req.body || {};
+  const sets = [], vals = [];
+  let i = 1;
+  if (full_name) { sets.push(`full_name = $${i++}`); vals.push(full_name); }
+  if (role) {
+    if (!ROLES[role]) return res.status(400).json({ error: 'bad_role' });
+    sets.push(`role = $${i++}`); vals.push(role);
+  }
+  if (typeof is_active === 'boolean') { sets.push(`is_active = $${i++}`); vals.push(is_active); }
+  if (password) {
+    if (String(password).length < 8) return res.status(400).json({ error: 'weak_password' });
+    sets.push(`password_hash = $${i++}`); vals.push(hashPassword(password));
+  }
+  if (!sets.length) return res.status(400).json({ error: 'nothing_to_update' });
+  sets.push('updated_at = now()');
+  vals.push(id);
+  await q(`UPDATE users SET ${sets.join(', ')} WHERE id = $${i}`, vals);
+  await audit(req, 'update', 'users', id, Object.keys(req.body || {}).join(','));
   res.json({ ok: true });
-}));
+});
 
-/* ---------- public writes ---------- */
-app.post('/api/orders', wrap(async (req, res) => {
-  const o = req.body && req.body.order;
-  if (!o || !o.id) return res.status(400).json({ error: 'bad_order' });
-  const saved = await DB.addOrder(o);
-  // بنرجّع رقم الطلب كمان عشان صفحة العملاء تعرضه في الفاتورة ورسالة واتساب
-  res.json({ ok: true, id: o.id, num: (saved && saved.num) || null });
-}));
-
-app.post('/api/orders/status', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const id = String((req.body && req.body.id) || '');
-  const status = String((req.body && req.body.status) || '');
-  if (!id) return res.status(400).json({ error: 'bad_id' });
-  const n = await DB.setOrderStatus(id, status);
-  res.json({ ok: true, updated: n });
-}));
-
-app.post('/api/orders/delete', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const id = String((req.body && req.body.id) || '');
-  if (!id) return res.status(400).json({ error: 'bad_id' });
-  const n = await DB.deleteOrder(id);
-  res.json({ ok: true, deleted: n });
-}));
-
-app.post('/api/orders/courier', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const id = String((req.body && req.body.id) || '');
-  const courier = String((req.body && req.body.courier) || '');
-  if (!id) return res.status(400).json({ error: 'bad_id' });
-  const n = await DB.setOrderCourier(id, courier);
-  res.json({ ok: true, updated: n });
-}));
-
-app.post('/api/orders/courier-rename', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const from = String((req.body && req.body.from) || '');
-  const to = String((req.body && req.body.to) || '');
-  if (!from || !to) return res.status(400).json({ error: 'bad_name' });
-  const n = await DB.renameCourier(from, to);
-  res.json({ ok: true, updated: n });
-}));
-
-app.post('/api/customers', wrap(async (req, res) => {
-  const c = req.body && req.body.customer;
-  if (!c || !c.id) return res.status(400).json({ error: 'bad_customer' });
-  await DB.addCustomer(c);
-  res.json({ ok: true, id: c.id });
-}));
-
-/* ---------- backups ---------- */
-app.get('/api/backup/status', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  res.json(await BACKUP.status());
-}));
-
-app.post('/api/backup/now', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const r = await BACKUP.run(true);
-  res.json(Object.assign({ ok: true }, r, await BACKUP.status()));
-}));
-
-app.get('/api/backup', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const st = await DB.exportState();
-  const name = 'tarbousha-' + new Date().toISOString().slice(0, 10) + '.json';
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="' + name + '"');
-  res.send(JSON.stringify({ at: new Date().toISOString(), app: 'tarbousha', data: st }, null, 1));
-}));
-
-app.post('/api/restore', express.json({ limit: '40mb' }), wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  let body = req.body;
-  if (typeof body === 'string') { try { body = JSON.parse(body); } catch (e) { return res.status(400).json({ error: 'bad_json' }); } }
-  const st = body && body.data ? body.data : body;
-  if (!st || typeof st !== 'object' || (!st.menu && !st.orders)) return res.status(400).json({ error: 'not_a_backup' });
-  await BACKUP.run(true);            // نسخة أمان قبل الاسترجاع
-  await DB.importState(st);
+app.delete('/api/users/:id', needAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (id === req.user.id) return res.status(400).json({ error: 'cannot_delete_self' });
+  await q('UPDATE users SET is_active = false, updated_at = now() WHERE id = $1', [id]);
+  await audit(req, 'delete', 'users', id, 'تعطيل مستخدم');
   res.json({ ok: true });
-}));
+});
 
-app.post('/api/restore-snapshot', wrap(async (req, res) => {
-  if (!needAdmin(req, res)) return;
-  const id = String((req.body && req.body.id) || '');
-  const snap = await DB.getSnapshot(id);
-  if (!snap) return res.status(404).json({ error: 'not_found' });
-  await BACKUP.run(true);
-  await DB.importState(JSON.parse(snap.data));
-  res.json({ ok: true, at: snap.at });
-}));
+/* ---------------------------------------------------------------- العملاء */
+app.get('/api/customers', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'customers')) return res.status(403).json({ error: 'forbidden' });
+  const r = await q(`SELECT * FROM customers ORDER BY id DESC LIMIT 500`);
+  res.json({ customers: r.rows });
+});
 
-/* ---------- misc ---------- */
-app.get('/api/health', wrap(async (req, res) => {
-  const c = await DB.pool.query('SELECT 1 AS ok');
-  res.json({ ok: c.rows[0].ok === 1, uptime: Math.round(process.uptime()) });
-}));
-app.post('/api/smtp', (req, res) => res.status(410).json({ error: 'smtp_unavailable' }));
+app.post('/api/customers', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'customers')) return res.status(403).json({ error: 'forbidden' });
+  const { name, phone, email, tax_number, address, notes } = req.body || {};
+  if (!name) return res.status(400).json({ error: 'missing_name' });
+  const r = await q(
+    `INSERT INTO customers (name, phone, email, tax_number, address, notes)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [name, phone || null, email || null, tax_number || null, address || null, notes || null]);
+  await audit(req, 'create', 'customers', r.rows[0].id, name);
+  res.json({ ok: true, customer: r.rows[0] });
+});
 
-/* ---------- pages ---------- */
-app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
-app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+/* ---------------------------------------------------------------- الشحنات */
+app.get('/api/shipments', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'shipments')) return res.status(403).json({ error: 'forbidden' });
+  const r = await q(`
+    SELECT s.*, c.name AS customer_name
+      FROM shipments s LEFT JOIN customers c ON c.id = s.customer_id
+     ORDER BY s.id DESC LIMIT 500`);
+  res.json({ shipments: r.rows });
+});
 
+app.post('/api/shipments', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'shipments')) return res.status(403).json({ error: 'forbidden' });
+  const b = req.body || {};
+  if (!b.file_no) return res.status(400).json({ error: 'missing_file_no' });
+  const r = await q(
+    `INSERT INTO shipments (file_no, customer_id, container_no, bl_no, origin, port,
+                            goods_desc, weight_kg, eta, status, charges, profit, notes, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+    [b.file_no, b.customer_id || null, b.container_no || null, b.bl_no || null,
+     b.origin || null, b.port || null, b.goods_desc || null, b.weight_kg || null,
+     b.eta || null, b.status || 'open', b.charges || 0, b.profit || 0,
+     b.notes || null, req.user.id]);
+  await audit(req, 'create', 'shipments', r.rows[0].id, b.file_no);
+  res.json({ ok: true, shipment: r.rows[0] });
+});
+
+/* ---------------------------------------------------------------- الفواتير */
+app.get('/api/invoices', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'invoices')) return res.status(403).json({ error: 'forbidden' });
+  const r = await q(`
+    SELECT i.*, c.name AS customer_name, s.file_no
+      FROM invoices i
+      LEFT JOIN customers c ON c.id = i.customer_id
+      LEFT JOIN shipments s ON s.id = i.shipment_id
+     ORDER BY i.id DESC LIMIT 500`);
+  res.json({ invoices: r.rows });
+});
+
+app.post('/api/invoices', needAuth, async (req, res) => {
+  if (!can(req.user.role, 'invoices')) return res.status(403).json({ error: 'forbidden' });
+  const b = req.body || {};
+  const subtotal = Number(b.subtotal || 0);
+  const taxRate = Number(b.tax_rate != null ? b.tax_rate : 14);
+  const tax = +(subtotal * taxRate / 100).toFixed(2);
+  const total = +(subtotal + tax).toFixed(2);
+  // رقم الفاتورة: INV-0001 وهكذا (من عداد في الداتابيز)
+  const seq = Number((await q(`SELECT COALESCE(MAX(id),0)+1 AS n FROM invoices`)).rows[0].n);
+  const number = (b.number || 'INV-' + String(seq).padStart(4, '0'));
+  const r = await q(
+    `INSERT INTO invoices (number, customer_id, shipment_id, issue_date, due_date, currency,
+                           subtotal, tax_rate, tax_amount, total, notes, created_by)
+     VALUES ($1,$2,$3,COALESCE($4,CURRENT_DATE),$5,COALESCE($6,'EGP'),$7,$8,$9,$10,$11,$12) RETURNING *`,
+    [number, b.customer_id || null, b.shipment_id || null, b.issue_date || null,
+     b.due_date || null, b.currency || 'EGP', subtotal, taxRate, tax, total,
+     b.notes || null, req.user.id]);
+  await audit(req, 'create', 'invoices', r.rows[0].id, number);
+  res.json({ ok: true, invoice: r.rows[0] });
+});
+
+/* ---------------------------------------------------------------- لوحة المعلومات */
+app.get('/api/stats', needAuth, async (req, res) => {
+  const s = await q(`
+    SELECT
+      (SELECT count(*)::int FROM shipments)                          AS shipments_total,
+      (SELECT count(*)::int FROM shipments WHERE status <> 'closed') AS shipments_open,
+      (SELECT COALESCE(sum(total),0)::numeric FROM invoices)         AS invoices_total,
+      (SELECT count(*)::int FROM invoices WHERE status = 'unpaid')   AS invoices_unpaid,
+      (SELECT count(*)::int FROM customers)                          AS customers_total,
+      (SELECT count(*)::int FROM users WHERE is_active)              AS users_total`);
+  res.json(s.rows[0]);
+});
+
+/* ---------------------------------------------------------------- سجل الحركات */
+app.get('/api/audit', needAdmin, async (req, res) => {
+  const r = await q(`SELECT * FROM audit_log ORDER BY id DESC LIMIT 200`);
+  res.json({ log: r.rows });
+});
+
+/* ---------------------------------------------------------------- الصفحات */
+// الشاشات نفسها (نسخة أوسيريس) — محتاجة تسجيل دخول
+app.get('/', (req, res) => {
+  if (!req.user) return res.redirect('/login.html');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+app.get('/login.html', (req, res) => res.sendFile(path.join(__dirname, 'login.html')));
+app.get('/login', (req, res) => res.redirect('/login.html'));
+app.get('/healthz', async (req, res) => {
+  try { await q('SELECT 1'); res.json({ ok: true }); }
+  catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
+/* ---------------------------------------------------------------- التشغيل */
 (async () => {
-  if (!process.env.DATABASE_URL && !global.__PG_POOL__) {
-    console.error('مفيش DATABASE_URL — حط رابط قاعدة بيانات Neon في متغيرات البيئة.');
+  if (!process.env.DATABASE_URL) {
+    console.error('مفيش DATABASE_URL — حط رابط قاعدة Neon في متغيرات البيئة.');
     process.exit(1);
   }
-  await DB.init();
-  const seedPath = path.join(__dirname, 'seed.json');
-  if (fs.existsSync(seedPath)) {
-    const seeded = await DB.seedIfEmpty(JSON.parse(fs.readFileSync(seedPath, 'utf8')));
-    if (seeded) console.log('تم تهيئة قاعدة البيانات بالمنيو الافتراضي');
-  }
-  BACKUP.schedule();
-  app.listen(PORT, () => console.log('طربوشة شغال على http://localhost:' + PORT));
+  await initDb();
+  app.listen(PORT, () => console.log('أوزيريس شغال على بورت ' + PORT));
 })().catch(e => { console.error('مش قادر يبدأ:', e.message); process.exit(1); });
