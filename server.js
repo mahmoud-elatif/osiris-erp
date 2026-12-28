@@ -237,9 +237,9 @@ app.post('/api/customers', needAuth, async (req, res) => {
   const { name, phone, email, tax_number, address, notes } = req.body || {};
   if (!name) return res.status(400).json({ error: 'missing_name' });
   const r = await q(
-    `INSERT INTO customers (name, phone, email, tax_number, address, notes)
-     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-    [name, phone || null, email || null, tax_number || null, address || null, notes || null]);
+    `INSERT INTO customers (code, name, phone, email, tax_no, address, notes)
+     VALUES (COALESCE($7, 'C-' || lpad((COALESCE((SELECT max(id) FROM customers),0)+1)::text, 4, '0')), $1,$2,$3,$4,$5,$6) RETURNING *`,
+    [name, phone || null, email || null, tax_number || null, address || null, notes || null, (req.body || {}).code || null]);
   await audit(req, 'create', 'customers', r.rows[0].id, name);
   res.json({ ok: true, customer: r.rows[0] });
 });
@@ -259,9 +259,9 @@ app.post('/api/shipments', needAuth, async (req, res) => {
   const b = req.body || {};
   if (!b.file_no) return res.status(400).json({ error: 'missing_file_no' });
   const r = await q(
-    `INSERT INTO shipments (file_no, customer_id, container_no, bl_no, origin, port,
-                            goods_desc, weight_kg, eta, status, charges, profit, notes, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+    `INSERT INTO shipments (no, customer_id, bl_no, pol, pod,
+                            goods_description, weight_kg, eta, status, sell_price, profit, remarks, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
     [b.file_no, b.customer_id || null, b.container_no || null, b.bl_no || null,
      b.origin || null, b.port || null, b.goods_desc || null, b.weight_kg || null,
      b.eta || null, b.status || 'open', b.charges || 0, b.profit || 0,
@@ -274,7 +274,7 @@ app.post('/api/shipments', needAuth, async (req, res) => {
 app.get('/api/invoices', needAuth, async (req, res) => {
   if (!can(req.user.role, 'invoices')) return res.status(403).json({ error: 'forbidden' });
   const r = await q(`
-    SELECT i.*, c.name AS customer_name, s.file_no
+    SELECT i.*, c.name AS customer_name, s.no AS file_no
       FROM invoices i
       LEFT JOIN customers c ON c.id = i.customer_id
       LEFT JOIN shipments s ON s.id = i.shipment_id
